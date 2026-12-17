@@ -1,0 +1,81 @@
+--- a/mods/spaces-sidebar/main.js
++++ b/mods/spaces-sidebar/main.js
+@@ -39,4 +39,5 @@
+ import { marks } from "./unread.js";
+ import { RANK } from "./agent-row.js";
++import { devRows, childShells, watchJobs, jobRows } from "./dev-terminals.js";
+ 
+ const MOD = "spaces-sidebar";
+@@ -214,4 +215,5 @@
+     if (checking()) return;
+     this.agentsUnder.start(cx);
++    watchJobs(this, cx);
+     cx.spawn(async (cx) => {
+       for (;;) {
+@@ -784,4 +786,7 @@
+         // Its agents (agents.js): lined up with the name, after the mark (or a worktree's branch icon).
+         const below = this.showAgents && !collapsed ? this.agentsUnder.rows(t, r.w.id, 8 + INDENT * depth + (r.tree ? WORKTREE_INSET : 0) + MARK_SIZE + MARK_GAP) : [];
++        // local: dev log and shell tabs stay accessible even with the agents folded.
++        if (!collapsed) below.push(...devRows(t, r.w, 8 + INDENT * depth + (r.tree ? WORKTREE_INSET : 0) + MARK_SIZE + MARK_GAP, this.devChildren?.get(r.w.id)));
++        if (!collapsed) below.push(...jobRows(t, r.w, 8 + INDENT * depth + (r.tree ? WORKTREE_INSET : 0) + MARK_SIZE + MARK_GAP, this.localJobs));
+         const ends = last && !below.length;
+         const at = { node: n.r.w.id, kids: n.kids.map((k) => k.w.id), folder: f?.id ?? null, depth, first: j === 0, last: ends, closes: ends ? closes : [] };
+@@ -1501,4 +1506,5 @@
+     // leaves the order to this one.
+     this.showAgents = under();
++    this.devChildren = childShells(raw, snapshot.all, panes());
+     // The Agent tasks switch, in either mode: off and on while the list draws the agents must still
+     // leave nothing stale here for when they come back under their spaces (tasks.js).
+--- a/mods/spaces-sidebar/menu.js
++++ b/mods/spaces-sidebar/menu.js
+@@ -56,4 +56,21 @@
+   fn(m);
+   model.save(m);
++}
++
++// local: "AI account…" (mods/folder-account, which runs `acct bind`). The folders a set of spaces is
++// in, without one already under another (a pin covers everything below it). This computer only.
++function spaceDirs(ids) {
++  const all = spaces();
++  const dirs = [...new Set(ids.map((id) => all.find((s) => s.id === id))
++    .filter((s) => s && !s.machine && s.folder).map((s) => s.folder.replace(/\/+$/, "")))];
++  return dirs.filter((d) => !dirs.some((o) => o !== d && d.startsWith(`${o}/`)));
++}
++function folderSpaces(m, id) {
++  const f = model.folder(m, id);
++  return f ? [...f.spaces, ...model.subfolders(m, id).flatMap((g) => folderSpaces(m, g.id))] : [];
++}
++function aiAccount(title, dirs) {
++  return { label: "AI account…", icon: "settings", hint: dirs.length ? "" : "no spaces",
++    act: () => openOverlay({ mod: "folder-account", kind: "dialog", width: 520, height: 400, props: { title, dirs } }) };
+ }
+ 
+@@ -91,4 +108,5 @@
+       ] : []),
+       ...(tg.git === "linked" ? [{ label: "Remove worktree", icon: "git-branch", act: worktree("remove", small) }] : []),
++      ...(tg.on ? [] : [aiAccount(spaces().find((s) => s.id === tg.id)?.name ?? "space", spaceDirs([tg.id]))]),
+       ...appearance(),
+       ...actions.map(({ id, label }, i) => ({
+@@ -140,4 +158,5 @@
+       { label: "New subfolder…", icon: "folder-plus", act: () => naming({ title: "New subfolder", parent: f.id, on: f.on }) },
+       { label: "Rename", icon: "square-pen", act: () => naming({ title: "Rename folder", folder: f.id, value: f.name }) },
++      ...(f.on ? [] : [aiAccount(f.name, spaceDirs(folderSpaces(m, f.id)))]),
+       ...appearance(),
+       ...(targets.length || up ? [{ section: "Move to", rule: true }] : []),
+--- a/mods/tabs-names/main.js
++++ b/mods/tabs-names/main.js
+@@ -97,4 +97,5 @@
+         if (command === "toggle-git") this.togglePanel("changes", cx, "git-panel");
+         // names: Databases, as Git: nothing while Database Explorer is switched off or not installed (its block is hidden then).
++        else if (command === "toggle-docker") this.togglePanel("docker", cx, "docker");
+         else if (command === "toggle-database") { if (shared("powertools.features")?.database_explorer !== false) this.togglePanel("database", cx, "database-explorer"); }
+         else if (this.hasEditor && (command === "toggle-editor" || command === "open-editor")) this.editorAction(focused()?.tab, command);
+--- a/mods/tabs-names/panels.js
++++ b/mods/tabs-names/panels.js
+@@ -7,4 +7,6 @@
+     variant: { mod: "git-panel", label: "Git", width: 54 } },
+   { id: "database", mod: "database-explorer", label: "Databases", icon: "mods/database-explorer/database.svg", width: 102 },
++  // local: the Docker panel (mods/docker), added 2026-12-17.
++  { id: "docker", mod: "docker", label: "Docker", icon: "icons/docker.svg", width: 82 },
+ ];
+ 

@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "AI account for a folder",
+  "overlay": { "kind": "dialog", "width": 520, "height": 400 },
+  "palette": [
+    { "title": "AI account for this space", "command": "mod.open", "args": { "name": "folder-account" }, "group": "Agents", "words": "acct account claude codex pin folder" }
+  ]
+}

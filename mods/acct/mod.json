@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "title": "Accounts",
+  "overlay": {
+    "kind": "dialog",
+    "width": 1120,
+    "height": 0.9
+  },
+  "palette": [
+    {
+      "title": "Accounts",
+      "command": "mod.open",
+      "args": { "name": "acct" },
+      "group": "Agents",
+      "words": "acct account switch claude codex login pool job worktree limits usage tokens"
+    }
+  ]
+}

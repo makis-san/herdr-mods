@@ -1,0 +1,599 @@
+#!/usr/bin/python3 -I
+"""Local project registry and development server manager for Linux."""
+import argparse
+import collections
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+ROOT = Path(os.getenv("DEV_ROOT", HOME / "Projects")).expanduser().resolve()
+DATA = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "dev"
+DB = DATA / "projects.json"
+
+
+class Error(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def short(path):
+    p = Path(path)
+    return str(Path("~") / p.relative_to(HOME)) if p.is_relative_to(HOME) else str(p)
+
+
+def output(*cmd, cwd=None):
+    r = sp.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return r.stdout.strip() if not r.returncode else ""
+
+
+def save(entries):
+    with tempfile.NamedTemporaryFile(mode="w", dir=DATA, delete=False) as f:
+        json.dump(entries, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, DB)
+
+
+@contextlib.contextmanager
+def registry():
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (DATA / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = json.loads(DB.read_text()) if DB.exists() else {}
+        if not isinstance(entries, dict) or any(
+            not isinstance(p, dict) or not re.fullmatch("[0-9a-f]{24}", str(p.get("id")))
+            or not isinstance(p.get("path"), str) for p in entries.values()
+        ):
+            raise Error(f"Invalid registry at {DB}")
+        before = json.dumps(entries)
+        yield entries
+        if before != json.dumps(entries):
+            save(entries)
+
+
+def slug(text):
+    return re.sub(r"[^a-zA-Z0-9_.-]+", "-", text).strip(".-") or "project"
+
+
+def register(entries, folder, name=None):
+    path = folder.expanduser().resolve()
+    if not path.is_dir():
+        raise Error(f"No directory at {path}")
+    for old, project in entries.items():
+        if project["path"] == str(path):
+            if name and old != name:
+                raise Error(f"Already registered as {old}")
+            return old, project
+    key = name or slug(path.name)
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", key):
+        raise Error("Use letters, digits, underscores, dots or dashes for a project name.")
+    if key in entries:
+        raise Error(f"{key} already points to {entries[key]['path']}. Use --name to choose another name.")
+    entries[key] = {"id": secrets.token_hex(12), "path": str(path), "added": now()}
+    return key, entries[key]
+
+
+def lookup(entries, target, *, add=False, name=None):
+    path = Path(target).expanduser().resolve()
+    if target in entries:
+        if name and name != target:
+            raise Error(f"Already registered as {target}")
+        if path.is_dir() and str(path) != entries[target]["path"]:
+            raise Error(f"Ambiguous name. Use ./{target} or {entries[target]['path']}")
+        return target, entries[target]
+    if add:
+        return register(entries, path, name)
+    for key, project in entries.items():
+        if project["path"] == str(path):
+            return key, project
+    raise Error(f"Unknown project {target!r}. See dev list or use dev add FOLDER.")
+
+
+def unit(p):
+    return f"dev-{p['id']}.service"
+
+
+def state(p):
+    r = sp.run(["systemctl", "--user", "show", unit(p),
+                "--property=ActiveState,MemoryCurrent,ControlGroup,MainPID"],
+               text=True, capture_output=True)
+    if r.returncode:
+        raise Error(r.stderr.strip() or "Cannot reach the systemd user manager.")
+    info = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    return info
+
+
+def running(info):
+    return info["ActiveState"] not in ("inactive", "failed")
+
+
+def branch(folder):
+    if not (folder / ".git").exists():
+        return ""
+    return (output("git", "branch", "--show-current", cwd=folder)
+            or output("git", "rev-parse", "--short", "HEAD", cwd=folder))
+
+
+def listening_ports():
+    ports = collections.defaultdict(set)
+    for line in output("ss", "-Hltunp").splitlines():
+        fields = line.split()
+        if len(fields) >= 5:
+            port = fields[4].split(":")[-1]
+            if port.isdigit():
+                for pid in re.findall(r"pid=(\d+)", line):
+                    ports[pid].add(int(port))
+    return ports
+
+
+def describe(name, project, listeners):
+    info = state(project)
+    folder = Path(project["path"])
+    status = "stopped" if folder.is_dir() else "missing"
+    ports = set()
+    if running(info):
+        status = "running" if info["ActiveState"] == "active" else info["ActiveState"]
+        group = info.get("ControlGroup", "")
+        if group and group.endswith("/" + unit(project)):
+            for proc in (Path("/sys/fs/cgroup") / group.lstrip("/")).rglob("cgroup.procs"):
+                with contextlib.suppress(OSError):
+                    for pid in proc.read_text().split():
+                        ports.update(listeners.get(pid, ()))
+    mem = info.get("MemoryCurrent", "")
+    return dict(name=name, path=str(folder), branch=branch(folder), status=status,
+                ports=sorted(ports), memory_mib=round(int(mem)/1048576) if mem.isdigit() else None,
+                last_started=project.get("last_started"))
+
+
+def show(entries, args):
+    if args.names:
+        for name in sorted(entries):
+            print(name)
+        return
+    listeners = listening_ports() if entries else {}
+    items = [describe(k, entries[k], listeners) for k in sorted(entries)]
+    if args.json:
+        print(json.dumps(items, indent=2))
+    elif not items:
+        print("No projects yet. Run dev add FOLDER or dev clone URL.")
+    else:
+        rows = [("PROJECT", "DEV SERVICE", "BRANCH", "PORTS", "MiB", "FOLDER")]
+        for i in items:
+            rows.append((i["name"], i["status"], i["branch"] or "-",
+                         ",".join(map(str, i["ports"])) or "-",
+                         str(i["memory_mib"]) if i["memory_mib"] is not None else "-", short(i["path"])))
+        widths = [max(map(len, values)) for values in zip(*rows)]
+        for row in rows:
+            print("  ".join(s.ljust(w) for s, w in zip(row, widths)).rstrip())
+
+
+def detect(folder):
+    package = folder / "package.json"
+    if package.is_file():
+        manifest = json.loads(package.read_text())
+        scripts = manifest.get("scripts", {})
+        script = next((k for k in ("dev", "start", "serve:local", "serve") if scripts.get(k)), None)
+        if script:
+            spec = manifest.get("packageManager", "")
+            manager = spec.partition("@")[0]
+            locks = {"pnpm-lock.yaml": "pnpm", "bun.lock": "bun", "bun.lockb": "bun",
+                     "yarn.lock": "yarn", "package-lock.json": "npm"}
+            found = {m for f, m in locks.items() if (folder / f).is_file()}
+            if not manager and len(found) > 1:
+                raise Error("Multiple lockfiles. Select a command with --cmd 'npm run dev' or similar.")
+            manager = manager or next(iter(found), "npm")
+            if manager not in locks.values():
+                raise Error("Unknown package manager. Specify --cmd.")
+            return [manager, "run", script]
+    if (folder / "Makefile").is_file() and re.search(
+        r"^dev\s*:", (folder / "Makefile").read_text(errors="replace"), re.M
+    ):
+        return ["make", "dev"]
+    raise Error("No recognized project script or make dev target. Specify --cmd or pass a command after --.")
+
+
+def command_for(project, override=None):
+    folder = Path(project["path"])
+    if not folder.is_dir():
+        raise Error(f"Missing directory {folder}")
+    return override or project.get("command") or detect(folder)
+
+
+def log_command(project, lines, follow=False):
+    return ["journalctl", "--user", "--unit", unit(project), "--no-pager",
+            "-o", "cat", "-n", str(lines)] + (["-f"] if follow else [])
+
+
+def project_argv(folder, command):
+    argv = ["/usr/bin/mise", "exec"]
+    if command[0] == "bun" and (folder / "package.json").is_file():
+        spec = json.loads((folder / "package.json").read_text()).get("packageManager", "")
+        if re.fullmatch(r"bun@\d+\.\d+\.\d+", spec):
+            argv.append(spec)
+    argv.extend(["--", *command])
+    if any((d / ".envrc").exists() for d in [folder, *folder.parents]):
+        argv = ["direnv", "exec", ".", *argv]
+    return argv
+
+
+def herdr(*args):
+    try:
+        reply = sp.run(["herdr-app", *args], text=True, capture_output=True, timeout=3)
+    except (OSError, sp.TimeoutExpired) as exc:
+        raise Error(f"Herdr unavailable ({exc})") from exc
+    if reply.returncode:
+        raise Error(reply.stderr.strip() or "Open Herdr to view this terminal.")
+    return reply.stdout
+
+
+def choose_space(spaces, folder, requested, parent):
+    local = [s for s in spaces if not s.get("machine")]
+    if requested:
+        matches = [s for s in local if requested in (s["id"], s["name"])]
+        if len(matches) != 1:
+            raise Error(f"Expected one local Herdr space named {requested!r}. See herdr-app ls.")
+        return matches[0]
+    if parent:
+        for space in local:
+            if any(term["terminal"] == parent for tab in space["tabs"] for term in tab["terminals"]):
+                return space
+    roots = [folder]
+    # A sibling worktree can live outside the base checkout's space.
+    common = output("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
+    if common and Path(common).name == ".git":
+        roots.append(Path(common).parent)
+    for path in roots:
+        matches = [(len(base.parts), s) for s in local if s.get("folder")
+                   and (base := Path(s["folder"]).expanduser().resolve()) != HOME
+                   and path.is_relative_to(base)]
+        if matches:
+            depth = max(d for d, _ in matches)
+            best = [s for d, s in matches if d == depth]
+            if len(best) == 1:
+                return best[0]
+            break
+    raise Error(f"No unique Herdr space for {short(folder)}. Specify --space NAME.")
+
+
+def open_terminal(folder, title, argv, requested, *, logs=False):
+    spaces = json.loads(herdr("ls"))["spaces"]
+    space = choose_space(spaces, folder, requested, os.getenv("HC_TERMINAL_ID"))
+    label = ("Run · " if logs else "Shell · ") + title
+    taken = {tab["name"] for tab in space["tabs"]}
+    if logs and label in taken:
+        print(f"Herdr · {space['name']} / {label} is already open")
+        return
+    base = label
+    suffix = 2
+    while label in taken:
+        label = f"{base} ({suffix})"
+        suffix += 1
+    if logs:
+        # tab.new wraps programs in an interactive shell. A direct core terminal
+        # exits with the log viewer, so Herdr removes its tab on service stop.
+        tab = "tb" + secrets.token_hex(16)
+        try:
+            reply = sp.run(["hc", "run", "--json", "--bg", "--no-parent", "--no-notify",
+                            "--rm", "--cwd", folder, "--label", "herdr.space=" + space["id"],
+                            "--label", "herdr.tab=" + tab, "--", *argv],
+                           capture_output=True, text=True, timeout=4)
+        except sp.TimeoutExpired as exc:
+            raise Error("Timed out opening the log viewer.") from exc
+        if reply.returncode:
+            raise Error(reply.stderr.strip() or "Cannot open Herdr terminal.")
+        # The app adopts the terminal asynchronously.
+        for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+            time.sleep(delay)
+            try:
+                herdr("do", "tab.rename", "--id", tab, "--name", label)
+                break
+            except Error:
+                if delay == 0.8:
+                    raise
+    else:
+        payload = dict(space=space["id"], folder=str(folder), name=label, focus=False)
+        if argv:
+            payload["argv"] = argv
+        herdr("do", "tab.new", json.dumps(payload))
+    print(f"Herdr · {space['name']} / {label}")
+
+
+def show_service(name, project, requested):
+    open_terminal(Path(project["path"]), name,
+                  [str(Path(__file__).resolve()), "_watch", project["id"], name],
+                  requested, logs=True)
+
+
+def watch_service(identifier, name):
+    if not re.fullmatch("[0-9a-f]{24}", identifier):
+        raise Error("Invalid service ID.")
+    project = {"id": identifier}
+    print(f"Live logs · {name}    Close this tab to detach. Stop with dev stop {name}.", flush=True)
+    # Let a fast restart reuse this viewer. A closed viewer never signals the service.
+    fmt = Path(__file__).resolve().with_name("log_format.py")
+    with sp.Popen(log_command(project, 60, True) + ["--all"], stdout=sp.PIPE) as tail, \
+            sp.Popen([sys.executable, "-I", fmt], stdin=tail.stdout) as viewer:
+        tail.stdout.close()
+        try:
+            while tail.poll() is None and viewer.poll() is None:
+                time.sleep(2)
+                if not running(state(project)):
+                    time.sleep(1)
+                    if not running(state(project)):
+                        break
+        finally:
+            if tail.poll() is None:
+                tail.terminate()
+    return 0
+
+
+def start(name, project, command, args):
+    folder = Path(project["path"])
+    argv = project_argv(folder, command)
+    # Start from the user manager's environment, not another project's shell.
+    paths = [HOME / ".local/bin", HOME / ".npm-global/bin",
+             HOME / ".local/share/mise/shims", HOME / ".cargo/bin",
+             "/usr/local/bin", "/usr/bin"]
+    sp.run(["systemd-run", "--user", "--quiet", "--collect", "--service-type=exec",
+            "--expand-environment=no", "--unit", unit(project), "--description", f"dev {name}",
+            "--property=TimeoutStopSec=10s", "--working-directory", folder,
+            "--setenv=PATH=" + os.pathsep.join(map(str, paths)), "--", *argv], check=True)
+    project["last_started"] = now()
+    time.sleep(0.55)
+    if not running(state(project)):
+        print(f"{name} exited during startup. Recent logs:", file=sys.stderr)
+        sp.run(log_command(project, 12))
+        return 1
+    print(f"Started {name} in {short(folder)}. Follow with dev logs {name} -f")
+    if not args.no_herdr and (args.space or os.getenv("DEV_HERDR") != "0"):
+        try:
+            show_service(name, project, args.space)
+        except (Error, OSError, ValueError) as exc:
+            print(f"dev: {exc} Reopen logs with dev show {name} --space NAME.", file=sys.stderr)
+    return 0
+
+
+def stop(name, project):
+    if running(state(project)):
+        sp.run(["systemctl", "--user", "stop", unit(project)], check=True)
+        print(f"Stopped {name}")
+    else:
+        print(f"{name} is already stopped")
+
+
+def doctor(folder):
+    ok = True
+    for tool in ("git", "mise", "systemd-run", "systemctl", "journalctl", "ss"):
+        binary = shutil.which(tool)
+        print(f"{tool:13} {binary or 'missing'}")
+        ok &= bool(binary)
+    manager = output("systemctl", "--user", "show", "--property=Version", "--value")
+    print(f"User systemd  {manager or 'unavailable'}")
+    print(f"Registry      {DB}")
+    print(f"Clone root    {ROOT}")
+    print(f"Folder        {folder}")
+    selected = output("mise", "which", "node", cwd=folder)
+    print(f"mise Node     {selected or 'unavailable'}")
+    if folder == Path.cwd():
+        shell_node = shutil.which("node")
+        print(f"Shell Node    {shell_node or 'unavailable'}")
+        if selected and shell_node and Path(shell_node).resolve() not in (
+            Path(selected).resolve(), Path("/usr/bin/mise")
+        ):
+            print("Shell Node differs from mise. Open a new terminal.")
+            ok = False
+    return int(not (ok and manager and selected))
+
+
+def parser():
+    cli = argparse.ArgumentParser(prog="dev", description=__doc__,
+        epilog="Examples: dev clone URL  ·  dev start ./app  ·  dev logs app -f  ·  dev stop app")
+    subs = cli.add_subparsers(dest="action", required=True, metavar="COMMAND")
+    for action, help_text in [
+        ("clone", "Clone a Git URL into ~/Projects or a destination and track it"),
+        ("init", "Create an empty project folder and track it"),
+        ("add", "Track an existing folder or set its start command"),
+        ("list", "Show tracked projects, branches, ports and memory"),
+        ("start", "Run a name or folder in the background, tracking it automatically"),
+        ("stop", "Stop only the service launched by dev"),
+        ("restart", "Restart a managed project"),
+        ("logs", "Read a project's service logs"),
+        ("show", "Reopen live app logs under a Herdr space"),
+        ("shell", "Open a Herdr terminal in a folder or project, optionally running a command after --"),
+        ("path", "Print the absolute folder for a name"),
+        ("new", "Create and register a Git worktree on a new branch"),
+        ("forget", "Unregister a stopped project and keep its files"),
+        ("clean", "Review missing folders and optionally remove stale registrations"),
+        ("doctor", "Check the tools, user services and Node selection"),
+    ]:
+        p = subs.add_parser(action, help=help_text, description=help_text,
+                            aliases=["ls"] if action == "list" else [])
+        if action == "clone":
+            p.add_argument("url")
+            p.add_argument("destination", nargs="?", type=Path)
+            p.add_argument("-b", "--branch")
+        elif action == "new":
+            p.add_argument("branch")
+            p.add_argument("--from", dest="source", default=".", help="repository path or name")
+            p.add_argument("--base", default="HEAD", help="commit to branch from")
+            p.add_argument("--dest", type=Path)
+        elif action == "list":
+            fmt = p.add_mutually_exclusive_group()
+            fmt.add_argument("--json", action="store_true")
+            fmt.add_argument("--names", action="store_true")
+        elif action == "clean":
+            p.add_argument("--apply", action="store_true", help="forget missing, stopped entries only")
+        else:
+            p.add_argument("target", nargs="?" if action not in ("init", "forget") else None, default=".",
+                           help="folder or registered name, defaults to current directory")
+        if action in ("add", "init", "clone", "start", "new"):
+            p.add_argument("--name", help="unique local project name")
+        if action in ("add", "init", "clone", "start", "restart", "new"):
+            p.add_argument("--cmd", help="save a command locally, e.g. 'npm run dev:web'. No shell expansion")
+        if action in ("clone", "new", "init"):
+            p.add_argument("--start", action="store_true", help="also launch the project")
+        if action in ("clone", "new", "init", "start", "restart", "show", "shell"):
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--space", help="Herdr space name or ID (default: caller's space or nearest project folder)")
+            if action not in ("show", "shell"):
+                group.add_argument("--no-herdr", action="store_true", help="start without a log tab")
+        if action == "shell":
+            p.add_argument("--title", help="short name for the shell")
+        if action == "logs":
+            p.add_argument("-n", type=int, default=60)
+            p.add_argument("-f", "--follow", action="store_true")
+    return cli
+
+
+def create(args):
+    if args.action == "clone":
+        basename = re.split(r"[:/]", args.url.rstrip("/"))[-1].removesuffix(".git")
+        dest = (args.destination or ROOT / slug(basename)).expanduser().resolve()
+        cmd = ["git", "clone"]
+        if args.branch:
+            cmd += ["--branch", args.branch]
+        cmd += ["--", args.url, dest]
+    elif args.action == "new":
+        with registry() as entries:
+            source = (Path(lookup(entries, args.source)[1]["path"]) if args.source in entries
+                      else Path(args.source).expanduser().resolve())
+        repo = output("git", "rev-parse", "--show-toplevel", cwd=source)
+        if not repo:
+            raise Error("Run inside a Git repository or supply --from PROJECT.")
+        folder = Path(repo)
+        dest = (args.dest or folder.parent / (folder.name + "-worktrees") /
+                slug(args.branch)).expanduser().resolve()
+        cmd = ["git", "-C", folder, "worktree", "add", "-b", args.branch, "--", dest, args.base]
+    else:
+        dest = Path(args.target).expanduser().resolve()
+        cmd = None
+    with registry() as entries:
+        key = args.name or slug(dest.name)
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", key) or key in entries:
+            raise Error("Choose an unused project name with --name.")
+        if any(p["path"] == str(dest) for p in entries.values()):
+            raise Error(f"{dest} is already tracked.")
+    if dest.exists():
+        raise Error(f"{dest} exists. Use dev add for existing folders.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if cmd:
+        sp.run(cmd, check=True)
+    else:
+        dest.mkdir()
+    return dest
+
+
+def main():
+    argv = sys.argv[1:]
+    override = None
+    if argv[:1] == ["_watch"] and len(argv) == 3:
+        return watch_service(*argv[1:])
+    if argv[:1] in (["start"], ["restart"], ["shell"]) and "--" in argv:
+        idx = argv.index("--")
+        argv, override = argv[:idx], argv[idx+1:]
+        if not override:
+            raise Error("Supply a command after --")
+    args = parser().parse_args(argv or ["list"])
+    action = args.action
+    saved = shlex.split(args.cmd) if getattr(args, "cmd", None) is not None else None
+    if saved is not None and (not saved or not saved[0] or override):
+        raise Error("Use one nonempty --cmd or one command after --.")
+    created = create(args) if action in ("clone", "init", "new") else None
+    with registry() as entries:
+        if action in ("list", "ls"):
+            show(entries, args)
+            return 0
+        if action == "clean":
+            stale = [k for k, p in entries.items()
+                     if not Path(p["path"]).exists() and not running(state(p))]
+            for key in stale:
+                print("Forgot" if args.apply else "Missing", key, entries[key]["path"])
+                if args.apply:
+                    del entries[key]
+            if not stale:
+                print("No missing projects.")
+            elif not args.apply:
+                print("Use dev clean --apply to forget these entries. No files are deleted.")
+            return 0
+        if action == "doctor":
+            folder = Path(entries[args.target]["path"] if args.target in entries else args.target)
+            return doctor(folder.expanduser().resolve())
+        if action == "shell":
+            if args.target in entries:
+                name, project = lookup(entries, args.target)
+                folder = Path(project["path"])
+            else:
+                folder = Path(args.target).expanduser().resolve()
+                name = folder.name
+            if not folder.is_dir():
+                raise Error(f"No directory at {folder}")
+            title = args.title or (f"{name} / {Path(override[0]).name}" if override else name)
+            open_terminal(folder, title, project_argv(folder, override) if override else None, args.space)
+            return 0
+        if created or action == "add":
+            name, project = register(entries, created or Path(args.target), args.name)
+        else:
+            name, project = lookup(entries, args.target, add=action == "start",
+                                   name=getattr(args, "name", None))
+        if action == "path":
+            print(project["path"])
+            return 0
+        if action == "show":
+            if not running(state(project)):
+                raise Error(f"{name} is stopped. Use dev logs {name} for previous output.")
+            show_service(name, project, args.space)
+            return 0
+        if action == "stop":
+            stop(name, project)
+            return 0
+        if action == "forget":
+            if running(state(project)):
+                raise Error(f"Run dev stop {name} first.")
+            del entries[name]
+            print(f"Forgot {name}. Files kept at {project['path']}")
+            return 0
+        if action == "logs":
+            logs = log_command(project, args.n, args.follow)
+        else:
+            if action == "start" and running(state(project)):
+                raise Error(f"{name} is already running. Use dev restart {name}.")
+            if saved:
+                project["command"] = saved
+            if created or action == "add":
+                print(f"Tracking {name} at {short(project['path'])}", flush=True)
+            if action not in ("start", "restart") and not getattr(args, "start", False):
+                return 0
+            # Persist the service ID before starting a process, even if interrupted.
+            save(entries)
+            command = command_for(project, override)
+            if action == "restart":
+                stop(name, project)
+            return start(name, project, command, args)
+    return sp.call(logs)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Error, OSError, ValueError) as exc:
+        sys.exit(f"dev: {exc}")
+    except sp.CalledProcessError as exc:
+        sys.exit(f"dev: {exc.cmd[0]} failed (exit {exc.returncode})")
+    except KeyboardInterrupt:
+        sys.exit(130)

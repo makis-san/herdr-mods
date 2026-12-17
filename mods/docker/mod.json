@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Docker",
+  "palette": [
+    { "title": "Docker: Refresh containers", "command": "docker.refresh", "group": "Docker", "words": "containers compose" },
+    { "title": "Docker: Toggle This space / All folders", "command": "docker.toggle-scope", "group": "Docker", "words": "containers compose filter" }
+  ]
+}

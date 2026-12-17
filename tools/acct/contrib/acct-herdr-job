@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Start an agent in herdr on its own git worktree and its own account.
+#
+#   acct-herdr-job <job> [--pool P | --account A] [--kind claude|codex] [--repo DIR]
+#                  [--base REF] [--prompt TEXT] [--no-start] [-- agent args...]
+#
+# 1. acct leases an account for the job (from a pool: the one with the most
+#    headroom after what's already running) and pins the worktree path to it.
+# 2. herdr creates the worktree at that path, in its own workspace.
+# 3. herdr starts the agent in the worktree's pane; plain `claude` there
+#    resolves through acct's shim to the leased account.
+#
+# The lease ends when the agent exits; the worktree keeps its account (pin)
+# until `acct release <job>`. Set HERDR="herdr --session NAME" to target
+# another herdr session. Prints a JSON summary on success.
+set -euo pipefail
+
+die() { echo "acct-herdr-job: $*" >&2; exit 1; }
+[[ $# -ge 1 && $1 != -* ]] || die "usage: acct-herdr-job <job> [--pool P | --account A] [--kind claude] [--repo DIR] [--base REF] [--prompt TEXT] [--no-start] [-- args]"
+job=$1; shift
+kind=claude pool="" account="" repo="" base="" prompt="" start=1
+args=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --pool) pool=$2; shift 2 ;;
+    --account) account=$2; shift 2 ;;
+    --kind) kind=$2; shift 2 ;;
+    --repo) repo=$2; shift 2 ;;
+    --base) base=$2; shift 2 ;;
+    --prompt) prompt=$2; shift 2 ;;
+    --no-start) start=0; shift ;;
+    --) shift; args=("$@"); break ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+[[ -n $pool || -n $account ]] || die "pass --pool or --account"
+command -v jq >/dev/null || die "needs jq"
+read -r -a herdr <<<"${HERDR:-herdr}"
+repo=$(git -C "${repo:-.}" rev-parse --show-toplevel) || die "not in a git repo"
+git check-ref-format --branch "$job" >/dev/null || die "invalid branch"
+[[ $job != -* && $job != /* && $job != *..* ]] || die "invalid worktree name"
+wt="$repo/.claude/worktrees/$job"
+[[ $(realpath -m -- "$wt") == "$repo/.claude/worktrees/"* ]] || die "invalid worktree path"
+name=$(tr 'A-Z' 'a-z' <<<"$job" | tr -c 'a-z0-9_\n-' '-' | sed 's/^[^a-z]*//' | cut -c1-32)
+[[ -n $name ]] || name="job-$$"
+
+spec=(--account "$account"); [[ -n $pool ]] && spec=(--pool "$pool")
+lease=$(acct lease --provider "$kind" "${spec[@]}" --job "$job" --dir "$wt" --ttl 10m --json)
+leased=$(jq -r .account <<<"$lease")
+
+created=$("${herdr[@]}" worktree create --cwd "$repo" --branch "$job" --path "$wt" --label "$job" --no-focus ${base:+--base "$base"}) || {
+  acct release "$job" >/dev/null 2>&1 || true
+  die "herdr worktree create failed; lease released"
+}
+pane=$(jq -r '.result.root_pane.pane_id' <<<"$created")
+workspace=$(jq -r '.result.workspace.workspace_id' <<<"$created")
+
+if [[ $start == 1 ]]; then
+  "${herdr[@]}" agent start "$name" --kind "$kind" --pane "$pane" -- "${args[@]}" >/dev/null
+  [[ -n $prompt ]] && "${herdr[@]}" agent prompt "$name" "$prompt" >/dev/null
+fi
+
+jq -n --arg job "$job" --arg account "$leased" --arg provider "$kind" --arg worktree "$wt" \
+  --arg pane "$pane" --arg workspace "$workspace" --arg agent "$name" --argjson started "$start" \
+  '{job: $job, provider: $provider, account: $account, worktree: $worktree, workspace: $workspace, pane: $pane, agent: (if $started == 1 then $agent else null end)}'
