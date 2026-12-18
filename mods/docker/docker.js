@@ -1,12 +1,8 @@
 // Docker containers, grouped by the folder they belong to, and the space each folder belongs to.
 //
-// A container's folder comes from its labels, in this order:
-//   com.docker.compose.project.working_dir   a compose stack: the folder `docker compose up` ran in
-//   devcontainer.local_folder                a dev container: the project it was made for
-// A container with neither has no folder ("standalone"). Kubernetes' own containers (k8s_*) go in a
-// group of their own. Grouping by folder, not by compose project name, keeps two stacks with the same
-// name apart (two worktrees both called "local").
-//
+// Prefer explicit Compose and Dev Container labels. Only infer a folder from a bind
+// mount when Docker has no project path. Group by path so worktrees stay separate.
+
 // Nothing here touches the app, so this file runs under `node` too (docker.test.mjs).
 
 export const LABEL_DIR = "com.docker.compose.project.working_dir";
@@ -31,6 +27,9 @@ export const PS_FORMAT = "{" + [
 ].join(",") + "}";
 
 export const PS_ARGS = ["ps", "-a", "--no-trunc", "--format", PS_FORMAT];
+
+// Ask only for host bind sources. Named volumes and container-side paths are unrelated.
+export const BIND_FORMAT = '{"id":{{json .Id}},"binds":[{{range .Mounts}}{{if eq .Type "bind"}}{{json .Source}},{{end}}{{end}}null]}';
 
 export const K8S = "k8s";
 export const STANDALONE = "standalone";
@@ -67,15 +66,26 @@ export function firstPort(ports) {
   return m ? Number(m[1]) : null;
 }
 
+function absolute(path) {
+  if (typeof path !== "string" || !path.startsWith("/")) return null;
+  const parts = [];
+  for (const segment of path.split("/")) {
+    if (segment === "..") parts.pop();
+    else if (segment && segment !== ".") parts.push(segment);
+  }
+  return "/" + parts.join("/");
+}
+
 export function folderOf(c) {
-  if (c.dir) return trim(c.dir);
-  if (c.dev) return trim(c.dev);
-  return null;
+  const explicit = absolute(c.dir) || absolute(c.dev);
+  if (explicit) return explicit;
+  const config = (c.files || "").split(",").map(absolute).find(Boolean);
+  return config ? config.slice(0, config.lastIndexOf("/")) || "/" : null;
 }
 
 export function groupKey(c) {
   const dir = folderOf(c);
-  if (dir) return `dir:${dir}`;
+  if (dir) return `${c.inferred ? "bind" : "dir"}:${dir}`;
   if (/^k8s_/.test(c.name ?? "")) return K8S;
   return STANDALONE;
 }
@@ -87,33 +97,63 @@ export function overall(containers) {
   return up === containers.length ? "running" : "partial";
 }
 
-// Folders that say where a space is: its own folder, and its terminals' folders, never home or wider
-// (a shell at ~ would claim every container).
+// A space with a project root stays scoped there even when a tab visits another
+// checkout. If no project root is set, use the first local project pane.
 export function spaceFolders(spaces, panes, home) {
-  const h = trim(home ?? "");
-  const wide = (f) => !f || f === "/" || f === h || under(h, f);
+  const h = absolute(home);
+  const usable = f => f && f !== "/" && !(h && under(h, f));
   const out = [];
   for (const s of spaces ?? []) {
-    if (s.machine) continue; // Docker here only lists this computer's containers.
-    const mine = new Set();
-    if (s.folder && !wide(trim(s.folder))) mine.add(trim(s.folder));
-    for (const p of panes ?? []) if (p.space === s.id && p.cwd && !wide(trim(p.cwd))) mine.add(trim(p.cwd));
-    for (const f of mine) out.push({ space: s.id, folder: f });
+    if (s.machine) continue;
+    let folder = absolute(s.folder);
+    if (!usable(folder)) {
+      folder = (panes ?? []).filter(p => p.space === s.id).map(p => absolute(p.cwd)).find(usable);
+    }
+    if (folder) out.push({ space: s.id, folder });
   }
   return out;
 }
 
-// The space a folder belongs to: the space whose folder holds it most closely. A space opened inside
-// the stack's folder (a subfolder of the compose project) counts too, after those holding it.
-export function spaceFor(dir, folders) {
-  if (!dir) return null;
-  let best = null, bestLen = -1;
-  for (const { space, folder } of folders) {
-    if (under(dir, folder) && folder.length > bestLen) { best = space; bestLen = folder.length; }
+function closest(paths, folders) {
+  let best = null;
+  for (const item of folders) {
+    if ((!best || item.folder.length > best.folder.length) && paths.some(p => under(p, item.folder))) {
+      best = item;
+    }
   }
-  if (best) return best;
-  for (const { space, folder } of folders) if (under(folder, dir)) return space;
-  return null;
+  return best;
+}
+
+export function spaceFor(dir, folders) {
+  const path = absolute(dir);
+  return path ? closest([path], folders)?.space ?? null : null;
+}
+
+// Filter before grouping. A nested checkout belongs in a parent folder view even
+// when it has its own space. A multi-mount container appears once per view.
+export function panelData(containers, folders, active, onlySpace = true, hideK8s = true) {
+  const root = folders.find(f => f.space === active)?.folder;
+  const candidates = onlySpace ? folders.filter(f => f.space === active) : folders;
+  const visible = [];
+  for (const c of containers) {
+    const dir = folderOf(c);
+    if (dir) {
+      if (!onlySpace || (root && under(dir, root))) visible.push(c);
+    } else if (groupKey(c) === K8S) {
+      if (!onlySpace && !hideK8s) visible.push(c);
+    } else {
+      const paths = (c.binds ?? []).map(absolute).filter(Boolean);
+      const bound = closest(paths, candidates);
+      if (bound) visible.push({ ...c, dir: bound.folder, inferred: true });
+      else if (!onlySpace) visible.push(c);
+    }
+  }
+  return {
+    list: groups(visible, candidates, active),
+    running: visible.filter(c => c.state === "running" || c.state === "restarting").length,
+    total: visible.length,
+    root,
+  };
 }
 
 // Containers into groups: { key, dir, projects, containers, space, state }, the active space's first,
@@ -122,7 +162,7 @@ export function groups(containers, folders, active) {
   const byKey = new Map();
   for (const c of containers) {
     const key = groupKey(c);
-    if (!byKey.has(key)) byKey.set(key, { key, dir: folderOf(c), projects: new Set(), containers: [] });
+    if (!byKey.has(key)) byKey.set(key, { key, dir: folderOf(c), inferred: Boolean(c.inferred), projects: new Set(), containers: [] });
     const g = byKey.get(key);
     if (c.project) g.projects.add(c.project);
     g.containers.push(c);

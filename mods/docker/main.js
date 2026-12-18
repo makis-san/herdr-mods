@@ -1,6 +1,5 @@
-// Docker: every container on this computer, grouped by the folder it belongs to (its compose
-// project's working dir, or a dev container's project folder), each folder tagged with the space it
-// belongs to. The active space's folders come first; "This space" shows only them.
+// Docker defaults to the project folder of the active space, including subfolders.
+// All spaces also shows containers without a matching project.
 //
 // A group: start / stop all, a terminal in its folder, go to its space (or open one there).
 // A container: start / stop, restart, logs and a shell (both as a new tab in the folder's space).
@@ -50,7 +49,8 @@ export default class Docker extends View {
     this.loaded = false;
     this.busy = {}; // container id or group key -> "starting" | "stopping" | "restarting"
     this.hot = null;
-    this.onlySpace = localStorage.getItem("onlySpace") === "1";
+    this.onlySpace = localStorage.getItem("dockerScope") !== "all";
+    this.bindCache = new Map();
     this.hideK8s = localStorage.getItem("hideK8s") !== "0";
     try { this.folded = JSON.parse(localStorage.getItem("folded") ?? "{}") ?? {}; } catch { this.folded = {}; }
     if (!(d.K8S in this.folded)) this.folded[d.K8S] = true;
@@ -69,6 +69,25 @@ export default class Docker extends View {
 
   shows() { return visible() && app()?.visible !== false; }
 
+  // Container mounts are immutable for a given ID. Read them once, in batches,
+  // only for unlabelled containers. Never load environment or credential fields.
+  async withBinds(containers) {
+    const unknown = containers.filter(c => d.groupKey(c) === d.STANDALONE);
+    const ids = new Set(unknown.map(c => c.id));
+    for (const id of this.bindCache.keys()) if (!ids.has(id)) this.bindCache.delete(id);
+    const missing = [...ids].filter(id => !this.bindCache.has(id));
+    for (let i = 0; i < missing.length; i += 100) {
+      try {
+        const r = await exec("docker", ["inspect", "--type", "container", "--format", d.BIND_FORMAT, ...missing.slice(i, i + 100)], { timeout: 10000 });
+        for (const row of d.parsePs(r.stdout)) {
+          if (Array.isArray(row.binds)) this.bindCache.set(row.id, row.binds.filter(Boolean));
+        }
+      } catch { /* Keep labelled containers visible if inspect is unavailable. */ }
+    }
+    for (const c of unknown) c.binds = this.bindCache.get(c.id) ?? [];
+    return containers;
+  }
+
   refresh(cx) {
     if (this.reading) return;
     this.reading = true;
@@ -79,7 +98,7 @@ export default class Docker extends View {
           this.error = (r.stderr || r.stdout || "docker ps failed").trim().split("\n").slice(-2).join(" ");
         } else {
           this.error = null;
-          this.containers = d.parsePs(r.stdout);
+          this.containers = await this.withBinds(d.parsePs(r.stdout));
         }
       } catch (e) {
         this.error = `Docker isn't reachable: ${e?.message ?? e}`;
@@ -122,7 +141,7 @@ export default class Docker extends View {
 
   setOnlySpace(v) {
     this.onlySpace = v;
-    localStorage.setItem("onlySpace", v ? "1" : "0");
+    localStorage.setItem("dockerScope", v ? "space" : "all");
   }
 
   toggleFold(key) {
@@ -141,25 +160,23 @@ export default class Docker extends View {
     const names = Object.fromEntries(all.map((s) => [s.id, s.name]));
     const colors = shared("space.colors") ?? {};
 
-    let list = d.groups(this.containers, folders, active);
-    if (this.hideK8s) list = list.filter((g) => g.key !== d.K8S);
-    if (this.onlySpace) list = list.filter((g) => g.space && g.space === active);
-    const counted = this.hideK8s ? this.containers.filter((c) => d.groupKey(c) !== d.K8S) : this.containers;
-    const running = counted.filter((c) => c.state === "running").length;
-    this.total = counted.length;
+    const { list, running, total, root } = d.panelData(this.containers, folders, active, this.onlySpace, this.hideK8s);
+    const empty = !this.onlySpace ? "No containers." : root
+      ? "No containers in this folder or its subfolders. Choose All spaces to see the rest."
+      : "No local project folder in this space. Choose All spaces to browse containers.";
 
     return v_flex().id("docker-root").size_full().bg(t.background).text_size(12.5).text_color(t.foreground)
-      .child(this.header(t, running))
+      .child(this.header(t, running, total, root))
       .child(
         v_flex().id("docker-list").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(10).gap(2).children(
           this.error ? [this.message(t, this.error)]
           : !this.loaded ? [this.message(t, "Reading containers…")]
-          : !list.length ? [this.message(t, this.onlySpace ? "No containers belong to this space's folders." : "No containers.")]
+          : !list.length ? [this.message(t, empty)]
           : list.map((g) => this.group(g, t, names, colors, active))
         ));
   }
 
-  header(t, running) {
+  header(t, running, total, root) {
     const seg = (id, label, on, action) => div().id(id).px(8).h(22).flex().items_center().rounded(5).text_size(11.5)
       .text_color(on ? t.foreground : t.muted).when(on, (el) => el.bg(t.selected))
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -168,17 +185,19 @@ export default class Docker extends View {
       .child(h_flex().items_center().gap(7)
         .child(svg(DOCKER).size(15).text_color(t.ansi4))
         .child(div().font_semibold().text_size(13).child("Docker"))
-        .child(div().text_color(t.dim).text_size(11.5).child(this.loaded && !this.error ? `${running} running · ${this.total ?? 0}` : ""))
+        .child(div().text_color(t.dim).text_size(11.5).child(this.loaded && !this.error ? `${running} of ${total} running` : ""))
         .child(div().flex_1())
         .child(this.iconButton("refresh", ICON("refresh"), "Refresh", t, (cx) => { this.reading = false; this.refresh(cx); }, this.reading)))
       .child(h_flex().gap(2).p(2).rounded(7).bg(t.surface)
-        .child(seg("scope-all", "All folders", !this.onlySpace, () => this.setOnlySpace(false)))
         .child(seg("scope-space", "This space", this.onlySpace, () => this.setOnlySpace(true)))
+        .child(seg("scope-all", "All spaces", !this.onlySpace, () => this.setOnlySpace(false)))
         .child(div().flex_1())
-        .child(seg("k8s", this.hideK8s ? "k8s hidden" : "k8s shown", !this.hideK8s, () => {
+        .when(!this.onlySpace, el => el.child(seg("k8s", this.hideK8s ? "k8s hidden" : "k8s shown", !this.hideK8s, () => {
           this.hideK8s = !this.hideK8s;
           localStorage.setItem("hideK8s", this.hideK8s ? "1" : "0");
-        })));
+        }))))
+      .when(Boolean(this.onlySpace && root), el => el.child(div().min_w(0).truncate().text_size(11)
+        .text_color(t.muted).tooltip(root + " and its subfolders").child(d.tilde(root, home()) + "/")));
   }
 
   message(t, text) {
@@ -205,8 +224,8 @@ export default class Docker extends View {
   group(g, t, names, colors, active) {
     const folded = Boolean(this.folded[g.key]);
     const here = g.space && g.space === active;
-    const title = g.key === d.K8S ? "Kubernetes" : g.key === d.STANDALONE ? "No folder" : d.baseName(g.dir);
-    const path = g.dir ? d.tilde(g.dir, home()) : g.key === d.K8S ? "k8s_* system containers" : "Started without compose or a dev container";
+    const title = g.inferred ? "Bind mounts" : g.key === d.K8S ? "Kubernetes" : g.key === d.STANDALONE ? "No folder" : d.baseName(g.dir);
+    const path = g.dir ? d.tilde(g.dir, home()) : g.key === d.K8S ? "k8s_* system containers" : "No matching project folder";
     const up = g.containers.filter((c) => c.state === "running" || c.state === "restarting");
     const busy = this.busy[g.key];
     const hot = this.hot === g.key;

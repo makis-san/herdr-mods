@@ -6,9 +6,15 @@ A Herdr Power Tools layout for Linux. See a dev server's ports beside its space,
 | --- | --- |
 | Server output | Expand a space and click **Logs** under the project. **Info** shows PID and ports when there is no readable output file. |
 | Agent terminals | Click **AI shell** to peek at a Herdr child terminal. A shell with a pane opens in that pane. |
-| Docker | Press **Alt+Shift+O** to open the panel. Choose **This space** to filter containers. |
+| Docker | Press **Alt+Shift+O** to open the panel. **This space** shows the project folder and its subfolders by default. **All spaces** includes other projects and unassigned containers. |
 | Account selection | Open **Accounts** from the palette or the sidebar strip. Right-click a local space or folder for **AI account…**. |
 | Project management | Use [dev](tools/dev/README.md) to clone, track and run projects. The [acct helper](tools/acct/README.md) handles account selection, worktrees and usage. |
+
+## Docker folder matching
+
+The panel follows the active local space. Its header shows the folder and the running count for the selected view. A nested project's containers appear in the parent view even if the nested project has its own space. An unrelated shell tab does not expand a project's scope.
+
+Docker Compose working directories, Dev Container folders and Compose file paths identify projects. For a container without those labels, the panel checks host bind mounts and groups matches separately. Named volumes alone cannot identify a project. **All spaces** includes unmatched containers and has a separate Kubernetes toggle. The panel remembers your selected view.
 
 ## Build a separate profile
 
