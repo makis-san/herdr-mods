@@ -5,10 +5,12 @@ import collections
 import contextlib
 import datetime
 import fcntl
+import functools
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shlex
 import shutil
@@ -21,6 +23,8 @@ HOME = Path.home()
 ROOT = Path(os.getenv("DEV_ROOT", HOME / "Projects")).expanduser().resolve()
 DATA = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "dev"
 DB = DATA / "projects.json"
+SHELLS = Path(__file__).resolve().with_name("agent_shells.py")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
 class Error(Exception):
@@ -124,7 +128,7 @@ def running(info):
 
 
 def branch(folder):
-    if not (folder / ".git").exists():
+    if not folder.is_dir():
         return ""
     return (output("git", "branch", "--show-current", cwd=folder)
             or output("git", "rev-parse", "--short", "HEAD", cwd=folder))
@@ -142,11 +146,62 @@ def listening_ports():
     return ports
 
 
-def describe(name, project, listeners):
+@functools.cache
+def shell_helper():
+    return runpy.run_path(str(SHELLS))
+
+
+def watch(project, pid):
+    """Record a running launcher, never its command line, environment or log path."""
+    if running(state(project)):
+        raise Error("This project already has a managed service.")
+    helper = shell_helper()
+    children, names, _ = helper["processes"]()
+    if pid not in names:
+        raise Error("Choose a live process owned by your user.")
+    folder = Path(project["path"])
+    try:
+        started = helper["process"](pid)
+        # Monorepo launchers often run at the root with a child in apps/<name>.
+        for child in helper["tree"](children, pid):
+            with contextlib.suppress(OSError):
+                if Path(os.readlink(f"/proc/{child}/cwd")) == folder:
+                    break
+        else:
+            raise Error(f"No process in that tree is working in {short(folder)}.")
+        parents = {child: parent for parent, kids in children.items() for child in kids}
+        owner = pid
+        while owner in parents and names.get(owner) not in helper["AGENTS"]:
+            owner = parents.pop(owner)
+        agent = names.get(owner) if names.get(owner) in helper["AGENTS"] else None
+        if helper["process"](pid) != started:
+            raise ProcessLookupError
+        project["watch"] = dict(pid=pid, started=started, boot=BOOT_ID.read_text().strip(), agent=agent)
+    except OSError as exc:
+        raise Error("Cannot verify the running process.") from exc
+
+
+def watched(project):
+    ref = project.get("watch")
+    if ref:
+        with contextlib.suppress(OSError):
+            if (ref["boot"] == BOOT_ID.read_text().strip()
+                    and shell_helper()["process"](ref["pid"]) == ref["started"]):
+                return ref
+    return None
+
+
+def external_logs(ref, lines=60, follow=True):
+    return [str(SHELLS), "follow" if follow else "tail", str(ref["pid"]),
+            str(ref["started"]), str(lines)]
+
+
+def describe(name, project, listeners, children):
     info = state(project)
     folder = Path(project["path"])
     status = "stopped" if folder.is_dir() else "missing"
     ports = set()
+    ref = None
     if running(info):
         status = "running" if info["ActiveState"] == "active" else info["ActiveState"]
         group = info.get("ControlGroup", "")
@@ -155,8 +210,13 @@ def describe(name, project, listeners):
                 with contextlib.suppress(OSError):
                     for pid in proc.read_text().split():
                         ports.update(listeners.get(pid, ()))
+    elif (ref := watched(project)):
+        status = "external"
+        for pid in shell_helper()["tree"](children, ref["pid"]):
+            ports.update(listeners.get(str(pid), ()))
     mem = info.get("MemoryCurrent", "")
     return dict(name=name, path=str(folder), branch=branch(folder), status=status,
+                external_pid=ref["pid"] if ref else None, agent=ref["agent"] if ref else None,
                 ports=sorted(ports), memory_mib=round(int(mem)/1048576) if mem.isdigit() else None,
                 last_started=project.get("last_started"))
 
@@ -167,15 +227,19 @@ def show(entries, args):
             print(name)
         return
     listeners = listening_ports() if entries else {}
-    items = [describe(k, entries[k], listeners) for k in sorted(entries)]
+    children = {}
+    if any(p.get("watch") for p in entries.values()):
+        children = shell_helper()["processes"]()[0]
+    items = [describe(k, entries[k], listeners, children) for k in sorted(entries)]
     if args.json:
         print(json.dumps(items, indent=2))
     elif not items:
         print("No projects yet. Run dev add FOLDER or dev clone URL.")
     else:
-        rows = [("PROJECT", "DEV SERVICE", "BRANCH", "PORTS", "MiB", "FOLDER")]
+        rows = [("PROJECT", "STATUS", "BRANCH", "PORTS", "MiB", "FOLDER")]
         for i in items:
-            rows.append((i["name"], i["status"], i["branch"] or "-",
+            status = i["status"] + (f" ({i['agent']})" if i["agent"] else "")
+            rows.append((i["name"], status, i["branch"] or "-",
                          ",".join(map(str, i["ports"])) or "-",
                          str(i["memory_mib"]) if i["memory_mib"] is not None else "-", short(i["path"])))
         widths = [max(map(len, values)) for values in zip(*rows)]
@@ -406,6 +470,7 @@ def parser():
         epilog="Examples: dev clone URL  ·  dev start ./app  ·  dev logs app -f  ·  dev stop app")
     subs = cli.add_subparsers(dest="action", required=True, metavar="COMMAND")
     for action, help_text in [
+        ("tui", "Open the interactive project dashboard"),
         ("clone", "Clone a Git URL into ~/Projects or a destination and track it"),
         ("init", "Create an empty project folder and track it"),
         ("add", "Track an existing folder or set its start command"),
@@ -437,6 +502,8 @@ def parser():
             fmt = p.add_mutually_exclusive_group()
             fmt.add_argument("--json", action="store_true")
             fmt.add_argument("--names", action="store_true")
+        elif action == "tui":
+            continue
         elif action == "clean":
             p.add_argument("--apply", action="store_true", help="forget missing, stopped entries only")
         else:
@@ -444,6 +511,8 @@ def parser():
                            help="folder or registered name, defaults to current directory")
         if action in ("add", "init", "clone", "start", "new"):
             p.add_argument("--name", help="unique local project name")
+        if action == "add":
+            p.add_argument("--watch-pid", type=int, help="track an existing process and its children read-only")
         if action in ("add", "init", "clone", "start", "restart", "new"):
             p.add_argument("--cmd", help="save a command locally, e.g. 'npm run dev:web'. No shell expansion")
         if action in ("clone", "new", "init"):
@@ -509,7 +578,18 @@ def main():
         argv, override = argv[:idx], argv[idx+1:]
         if not override:
             raise Error("Supply a command after --")
-    args = parser().parse_args(argv or ["list"])
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    args = parser().parse_args(argv or ["tui" if interactive else "list"])
+    if args.action == "tui":
+        if not interactive:
+            raise Error("The dashboard needs a terminal. Use dev list for plain output.")
+        base = Path(__file__).resolve().parent
+        python = base / ".venv/bin/python"
+        if python.is_file() and (base / "dashboard.py").is_file():
+            os.execv(python, [str(python), "-I", "-B", str(base / "dashboard.py")])
+        if argv:
+            raise Error(f"Install the dashboard in {base}/.venv using requirements-tui.txt.")
+        args = parser().parse_args(["list"])
     action = args.action
     saved = shlex.split(args.cmd) if getattr(args, "cmd", None) is not None else None
     if saved is not None and (not saved or not saved[0] or override):
@@ -554,7 +634,15 @@ def main():
         if action == "path":
             print(project["path"])
             return 0
+        if action == "add" and args.watch_pid is not None:
+            watch(project, args.watch_pid)
+        ref = watched(project)
+        if ref and action in ("start", "restart", "stop"):
+            raise Error(f"{name} is running outside dev (PID {ref['pid']}). Stop it with its owner first.")
         if action == "show":
+            if ref:
+                open_terminal(Path(project["path"]), name, external_logs(ref), args.space, logs=True)
+                return 0
             if not running(state(project)):
                 raise Error(f"{name} is stopped. Use dev logs {name} for previous output.")
             show_service(name, project, args.space)
@@ -569,7 +657,8 @@ def main():
             print(f"Forgot {name}. Files kept at {project['path']}")
             return 0
         if action == "logs":
-            logs = log_command(project, args.n, args.follow)
+            logs = (external_logs(ref, args.n, args.follow) if ref
+                    else log_command(project, args.n, args.follow))
         else:
             if action == "start" and running(state(project)):
                 raise Error(f"{name} is already running. Use dev restart {name}.")
@@ -580,12 +669,13 @@ def main():
             if action not in ("start", "restart") and not getattr(args, "start", False):
                 return 0
             # Persist the service ID before starting a process, even if interrupted.
+            project.pop("watch", None)
             save(entries)
             command = command_for(project, override)
             if action == "restart":
                 stop(name, project)
             return start(name, project, command, args)
-    return sp.call(logs)
+    os.execvp(logs[0], logs)
 
 
 if __name__ == "__main__":

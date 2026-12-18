@@ -113,20 +113,21 @@ def scan(roots):
                 continue
 
 
-def follow(pid, started):
+def follow(pid, started, lines=80, live=True):
     children, names, _ = processes()
     if process(pid) != started or pid not in names:
         raise ProcessLookupError
     group = tree(children, pid)
     ports = listeners()
     bound = sorted({p for child in group for p in ports.get(child, ())})
-    print(f"AI shell · {names[pid]} · PID {pid}", flush=True)
-    if bound:
+    if live:
+        print(f"AI shell · {names[pid]} · PID {pid}", flush=True)
+    if live and bound:
         print("Listening on " + "   ".join(f":{p}" for p in bound), flush=True)
     source = log_source(group)
     if not source:
         print("No readable log. The originating agent owns this shell's output.", flush=True)
-        while process(pid) == started:
+        while live and process(pid) == started:
             time.sleep(2)
         return
     _, path, info = source
@@ -135,7 +136,7 @@ def follow(pid, started):
     with os.fdopen(fd, "rb") as stream:
         if not os.path.samestat(os.fstat(fd), info) or process(pid) != started:
             return
-        stream.seek(max(0, info.st_size - 65536))
+        stream.seek(max(0, info.st_size - 65536) if lines > 0 else info.st_size)
         writer = runpy.run_path(str(Path(__file__).with_name("log_format.py")))["Writer"]()
         initial = True
         while process(pid) == started:
@@ -144,9 +145,12 @@ def follow(pid, started):
             data = stream.read(65536)
             if data:
                 if initial:
-                    data = b"\n".join(data.split(b"\n")[-81:])
+                    data = b"".join(data.splitlines(keepends=True)[-lines:])
                 writer.write(data)
-            else:
+            if not live:
+                writer.write(b"", flush=True)
+                return
+            if not data:
                 writer.write(b"", flush=True)
                 time.sleep(0.6)
             initial = False
@@ -155,8 +159,9 @@ def follow(pid, started):
 if __name__ == "__main__":
     if sys.argv[1] == "scan":
         print(json.dumps(list(scan(json.loads(sys.argv[2])))))
-    elif sys.argv[1] == "follow":
+    elif sys.argv[1] in ("follow", "tail"):
         try:
-            follow(int(sys.argv[2]), int(sys.argv[3]))
+            follow(int(sys.argv[2]), int(sys.argv[3]),
+                   int(sys.argv[4]) if len(sys.argv) > 4 else 80, sys.argv[1] == "follow")
         except (FileNotFoundError, ProcessLookupError, KeyboardInterrupt, BrokenPipeError):
             pass

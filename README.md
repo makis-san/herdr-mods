@@ -74,6 +74,8 @@ dev show orbit                   # reopen logs without starting another server
 dev stop orbit
 ```
 
+Install the [interactive dashboard](tools/dev/README.md#interactive-dashboard) to browse projects, search by port, follow live output and manage services with `dev`. The CLI also works without the dashboard.
+
 Use `dev clone <git-url>` to clone and track a project, or `dev init ~/Projects/orbit` to create an empty folder. Registrations live in `~/.local/share/dev/projects.json` by default. Add `--space NAME` to target a specific space when starting an app.
 
 ## Docker by folder

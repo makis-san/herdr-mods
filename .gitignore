@@ -27,3 +27,5 @@ state.json
 auth.json
 .credentials.json
 ledger.jsonl
+
+/tools/dev/.venv/

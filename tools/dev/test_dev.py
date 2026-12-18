@@ -34,6 +34,43 @@ class DevTests(unittest.TestCase):
         self.assertEqual(r.returncode != 0, fail, (args, r.stdout, r.stderr))
         return r.stdout.strip()
 
+    def test_plain_output(self):
+        self.assertEqual(self.dev(), self.dev("list"))
+        self.dev("tui", fail=True)
+
+    def test_watch_existing_app(self):
+        folder = self.base / "web"
+        folder.mkdir()
+        log = self.base / "web.log"
+        with log.open("wb") as output:
+            proc = subprocess.Popen(["python3", "-u", "-c",
+                "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',0)); "
+                "s.listen(); print(s.getsockname()[1]); print('ready', file=__import__('sys').stderr); time.sleep(45)"],
+                cwd=folder, stdout=output, stderr=subprocess.PIPE)
+            try:
+                self.assertEqual(proc.stderr.readline(), b"ready\n")
+                port = int(log.read_text())
+                self.dev("add", self.base, "--watch-pid", str(proc.pid), fail=True)
+                self.dev("add", folder, "--watch-pid", str(proc.pid))
+                item, = json.loads(self.dev("list", "--json"))
+                self.assertEqual((item["status"], item["ports"]), ("external", [port]))
+                self.assertEqual(self.dev("logs", "web", "-n", "1"), str(port))
+                for action in ("start", "restart", "stop"):
+                    self.dev(action, "web", fail=True)
+                self.assertIsNone(proc.poll())
+                original = json.loads(self.db.read_text())
+                for field, value in [("boot", "other"), ("started", -1)]:
+                    changed = json.loads(json.dumps(original))
+                    changed["web"]["watch"][field] = value
+                    self.db.write_text(json.dumps(changed))
+                    self.assertIn("stopped", self.dev("list"))
+                self.db.write_text(json.dumps(original))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                proc.stderr.close()
+        self.assertIn("stopped", self.dev("list"))
+
     def test_space_selection(self):
         api = runpy.run_path(str(DEV))
         choose = api["choose_space"]

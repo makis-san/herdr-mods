@@ -21,7 +21,13 @@ jobs:
         run: |
           python3 -B tests/agent_shells.py
           cd tools/dev
-          python3 -B -m unittest test_log_format test_dev.DevTests.test_space_selection test_dev.DevTests.test_init_and_collisions
+          python3 -B -m unittest test_log_format test_dev.DevTests.test_space_selection test_dev.DevTests.test_init_and_collisions test_dev.DevTests.test_plain_output
+      - name: Interactive project dashboard
+        working-directory: tools/dev
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-tui.txt
+          .venv/bin/python -B -m unittest test_dashboard
       - name: Build and verify both profiles
         run: python3 -B tests/profiles.py
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
