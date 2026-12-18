@@ -26,42 +26,6 @@
 +    this.devChildren = childShells(raw, snapshot.all, panes());
      // The Agent tasks switch, in either mode: off and on while the list draws the agents must still
      // leave nothing stale here for when they come back under their spaces (tasks.js).
---- a/mods/spaces-sidebar/menu.js
-+++ b/mods/spaces-sidebar/menu.js
-@@ -56,4 +56,21 @@
-   fn(m);
-   model.save(m);
-+}
-+
-+// local: "AI account…" (mods/folder-account, which runs `acct bind`). The folders a set of spaces is
-+// in, without one already under another (a pin covers everything below it). This computer only.
-+function spaceDirs(ids) {
-+  const all = spaces();
-+  const dirs = [...new Set(ids.map((id) => all.find((s) => s.id === id))
-+    .filter((s) => s && !s.machine && s.folder).map((s) => s.folder.replace(/\/+$/, "")))];
-+  return dirs.filter((d) => !dirs.some((o) => o !== d && d.startsWith(`${o}/`)));
-+}
-+function folderSpaces(m, id) {
-+  const f = model.folder(m, id);
-+  return f ? [...f.spaces, ...model.subfolders(m, id).flatMap((g) => folderSpaces(m, g.id))] : [];
-+}
-+function aiAccount(title, dirs) {
-+  return { label: "AI account…", icon: "settings", hint: dirs.length ? "" : "no spaces",
-+    act: () => openOverlay({ mod: "folder-account", kind: "dialog", width: 520, height: 400, props: { title, dirs } }) };
- }
- 
-@@ -91,4 +108,5 @@
-       ] : []),
-       ...(tg.git === "linked" ? [{ label: "Remove worktree", icon: "git-branch", act: worktree("remove", small) }] : []),
-+      ...(tg.on ? [] : [aiAccount(spaces().find((s) => s.id === tg.id)?.name ?? "space", spaceDirs([tg.id]))]),
-       ...appearance(),
-       ...actions.map(({ id, label }, i) => ({
-@@ -140,4 +158,5 @@
-       { label: "New subfolder…", icon: "folder-plus", act: () => naming({ title: "New subfolder", parent: f.id, on: f.on }) },
-       { label: "Rename", icon: "square-pen", act: () => naming({ title: "Rename folder", folder: f.id, value: f.name }) },
-+      ...(f.on ? [] : [aiAccount(f.name, spaceDirs(folderSpaces(m, f.id)))]),
-       ...appearance(),
-       ...(targets.length || up ? [{ section: "Move to", rule: true }] : []),
 --- a/mods/tabs-names/main.js
 +++ b/mods/tabs-names/main.js
 @@ -97,4 +97,5 @@

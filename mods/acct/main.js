@@ -3,7 +3,12 @@
 // Everything goes through the `acct` CLI (tools/acct).
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, run, theme, focused, spaces, agents, home, checking, notify, window, props } from "herdr";
+import { exec, run, theme, focused, spaces, agents, home, checking, shared, notify, window, props } from "herdr";
+
+// Recheck when the command finishes, even if names were visible at launch.
+function notifyAccount(message) {
+  if (shared("names.hidden") !== true) notify(message);
+}
 
 const STATUS_MS = 8000;
 const USAGE_MS = 90000;
@@ -188,7 +193,7 @@ export default class Accounts extends View {
       try {
         await fn(cx);
       } catch (e) {
-        notify({ title: "acct", body: String(e.message ?? e), level: "error" });
+        notifyAccount({ title: "acct", body: String(e.message ?? e), level: "error" });
       }
       this.busy[key] = false;
       await this.refresh(cx, false);
@@ -210,7 +215,7 @@ export default class Accounts extends View {
   pin(a, cx) {
     this.act(`pin-${a.provider}-${a.id}`, cx, async () => {
       const out = await this.acct(["bind", this.folder(), `${a.provider}=${a.id}`]);
-      notify({ title: "Pinned", body: out.trim(), level: "success", timeout: 4000 });
+      notifyAccount({ title: "Pinned", body: out.trim(), level: "success", timeout: 4000 });
     });
   }
 
@@ -248,7 +253,7 @@ export default class Accounts extends View {
     if (!raw || !this.bin) return;
     const job = raw.replace(/[^A-Za-z0-9._/-]+/g, "-");
     if (job.startsWith("-") || job.split("/").some(part => !part || part.startsWith(".") || part.includes(".."))) {
-      notify({ title: "Choose a valid relative branch name", level: "error" });
+      notifyAccount({ title: "Choose a valid relative branch name", level: "error" });
       return;
     }
     const prompt = this.jobPrompt.value().trim();
@@ -282,7 +287,7 @@ export default class Accounts extends View {
       run("space.new", { name: job, folder: wt, argv, ...(prompt ? { task: prompt } : {}) });
       this.jobName.set_value("");
       this.jobPrompt.set_value("");
-      notify({ title: `Job ${job}`, body: `${provider} on ${target} in ${short(wt)}`, level: "success", timeout: 5000 });
+      notifyAccount({ title: `Job ${job}`, body: `${provider} on ${target} in ${short(wt)}`, level: "success", timeout: 5000 });
     });
   }
 
@@ -311,6 +316,12 @@ export default class Accounts extends View {
 
   render(cx) {
     const t = theme();
+    if (shared("names.hidden") === true) {
+      if (this.strip) return h_flex().size_full().items_center().px(16).bg(t.chrome)
+        .text_color(t.dim).text_size(12).child("Accounts hidden");
+      return v_flex().size_full().items_center().justify_center().bg(t.popover)
+        .text_color(t.muted).child("Turn off Hide Names to view accounts.");
+    }
     if (this.strip) return this.renderStrip(t);
     const s = this.status;
     const root = v_flex().id("acct-root").size_full().bg(t.popover).text_color(t.foreground).text_size(12.5);

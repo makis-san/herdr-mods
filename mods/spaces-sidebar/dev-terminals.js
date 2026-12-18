@@ -42,17 +42,18 @@ function terminalRow(t, indent, id, name, label, active, open) {
 }
 
 export function devRows(t, space, indent, children) {
+  if (hidden()) return [];
   const rows = [];
   for (const tab of space.tabs ?? []) {
     const match = /^(Run|Shell) · (.+)$/.exec(tab.name);
     if (!match) continue;
     const label = match[1] === "Run" ? "Logs" : "Shell";
-    const title = hidden() ? "Terminal " + tab.index : match[2];
+    const title = match[2];
     rows.push(terminalRow(t, indent, tab.id, title, label, space.active && tab.active,
       () => run("tab.select", { id: tab.id })));
   }
   for (const {term, pane} of children ?? []) {
-    const name = hidden() ? "Terminal" : (term.name || term.program?.name || "Shell");
+    const name = term.name || term.program?.name || "Shell";
     rows.push(terminalRow(t, indent, term.address, name + " · " + term.address, "AI shell", false,
       () => pane ? run("pane.focus", { pane }) : run("terminal.peek", { terminal: term.address })));
   }
@@ -113,14 +114,15 @@ function peekJob(job, cx) {
       }
       run("terminal.peek", { terminal: address });
     } catch (err) {
-      notify({ title: "Could not open AI shell", body: String(err), level: "error" });
+      if (!hidden()) notify({ title: "Could not open AI shell", body: String(err), level: "error" });
     }
   });
 }
 
 export function jobRows(t, space, indent, jobs) {
+  if (hidden()) return [];
   return (jobs ?? []).filter(job => job.space === space.id).map(job => {
-    const title = hidden() ? "AI shell" : job.title;
+    const title = job.title;
     const label = job.logs ? "Logs" : "Info";
     const color = job.logs ? t.ansi2 : t.ansi6;
     const detail = job.ports.length ? job.ports.map(port => ":" + port).join("   ") : "PID " + job.pid;

@@ -9,7 +9,12 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, props, closeOverlay, theme, home, checking, notify, spaces } from "herdr";
+import { exec, props, closeOverlay, theme, home, checking, shared, notify, spaces } from "herdr";
+
+// Recheck when the command finishes, even if names were visible at launch.
+function notifyAccount(message) {
+  if (shared("names.hidden") !== true) notify(message);
+}
 
 const NAMES = { claude: "Claude", codex: "Codex", opencode: "OpenCode" };
 const ICONS = { claude: "icons/claude.svg", codex: "icons/codex.svg" };
@@ -78,8 +83,8 @@ export default class FolderAccount extends View {
         // Unbinding a folder with no pin is already the wanted state.
         if (r.code !== 0 && !(account === null && /no pin/i.test(r.stderr))) failed.push(`${tilde(d)}: ${(r.stderr || r.stdout).trim()}`);
       }
-      if (failed.length) notify({ title: "Couldn't set the account", body: failed.join("\n").slice(0, 400), level: "error" });
-      else notify({
+      if (failed.length) notifyAccount({ title: "Couldn't set the account", body: failed.join("\n").slice(0, 400), level: "error" });
+      else notifyAccount({
         title: `${NAMES[provider] ?? provider}: ${account ?? "inherited"}`,
         body: `New agents in ${this.title} ${account ? `run as ${account}` : "use the account from above"}.`,
         level: "success", timeout: 3000,
@@ -91,6 +96,10 @@ export default class FolderAccount extends View {
 
   render() {
     const t = theme();
+    if (shared("names.hidden") === true) {
+      return v_flex().size_full().items_center().justify_center().bg(t.popover)
+        .text_color(t.muted).child("Turn off Hide Names to view accounts.");
+    }
     const p = props() ?? {};
     const s = this.status;
     const providers = s?.providers?.length ? s.providers : [...new Set((s?.accounts ?? []).map((a) => a.provider))];

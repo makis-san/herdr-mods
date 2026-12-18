@@ -117,9 +117,9 @@ export default class Docker extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await exec("docker", [op, ...ids], { timeout: 120000 });
-        if (r.code !== 0) notify({ title: `docker ${op} failed`, body: (r.stderr || r.stdout).trim().slice(0, 300), level: "error" });
+        if (r.code !== 0 && shared("names.hidden") !== true) notify({ title: `docker ${op} failed`, body: (r.stderr || r.stdout).trim().slice(0, 300), level: "error" });
       } catch (e) {
-        notify({ title: `docker ${op} failed`, body: String(e?.message ?? e), level: "error" });
+        if (shared("names.hidden") !== true) notify({ title: `docker ${op} failed`, body: String(e?.message ?? e), level: "error" });
       }
       delete this.busy[key];
       this.reading = false;
@@ -161,19 +161,32 @@ export default class Docker extends View {
     const colors = shared("space.colors") ?? {};
 
     const { list, running, total, root } = d.panelData(this.containers, folders, active, this.onlySpace, this.hideK8s);
+    const masked = shared("names.hidden") === true;
     const empty = !this.onlySpace ? "No containers." : root
       ? "No containers in this folder or its subfolders. Choose All spaces to see the rest."
       : "No local project folder in this space. Choose All spaces to browse containers.";
 
     return v_flex().id("docker-root").size_full().bg(t.background).text_size(12.5).text_color(t.foreground)
-      .child(this.header(t, running, total, root))
+      .child(this.header(t, running, total, masked ? null : root))
       .child(
         v_flex().id("docker-list").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(10).gap(2).children(
-          this.error ? [this.message(t, this.error)]
+          this.error ? [this.message(t, masked ? "Docker unavailable" : this.error)]
           : !this.loaded ? [this.message(t, "Reading containers…")]
           : !list.length ? [this.message(t, empty)]
+          : masked ? list.map((g, index) => this.privateGroup(t, g, index))
           : list.map((g) => this.group(g, t, names, colors, active))
         ));
+  }
+
+  // No links or actions on anonymous rows. Never pass real identifiers to tooltips.
+  privateGroup(t, group, index) {
+    return v_flex().px(8).py(6).gap(6)
+      .child(h_flex().items_center().gap(6).child(this.dot(t, group.state))
+        .child(div().font_semibold().child(`Group ${index + 1}`)))
+      .children(group.containers.map((c, i) => h_flex().pl(18).gap(6).items_center()
+        .child(this.dot(t, c.state, 6))
+        .child(div().child(`Container ${i + 1}`))
+        .child(div().text_color(t.muted).child(c.state))));
   }
 
   header(t, running, total, root) {
