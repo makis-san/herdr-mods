@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 220" width="1120" height="220" role="img" aria-labelledby="title desc">
+  <title id="title">Herdr Mods</title>
+  <desc id="desc">A terminal connected to three rows for a shell, logs and Docker.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".5">
+      <stop stop-color="#111521"/><stop offset=".6" stop-color="#192139"/><stop offset="1" stop-color="#202948"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#adbcfc" fill-opacity=".18"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/><stop offset=".55" stop-color="white"/>
+    </linearGradient>
+    <mask id="mask"><rect width="1120" height="220" fill="url(#fade)"/></mask>
+  </defs>
+  <rect width="1120" height="220" rx="20" fill="url(#sky)"/>
+  <rect width="1120" height="220" rx="20" fill="url(#dots)" mask="url(#mask)"/>
+  <g font-family="Inter, DejaVu Sans, sans-serif">
+    <text x="54" y="115" font-size="74" font-weight="bold" letter-spacing="-3" fill="#f5f7ff">Herdr <tspan fill="#9eb9ff">Mods</tspan></text>
+    <text x="59" y="161" font-size="23" fill="#c3cde3">See what’s running in your space.</text>
+  </g>
+  <g fill="none" stroke="#8aa8ee" stroke-width="2.5">
+    <path d="M760 110H906M788 110Q808 110 808 90V70Q808 50 828 50H906M788 110Q808 110 808 130V150Q808 170 828 170H906"/>
+    <rect x="646" y="63" width="114" height="94" rx="17" fill="#171e34"/>
+    <path d="M647 86H759" stroke-opacity=".4"/>
+    <path d="M674 104l16 16-16 16m26 0h26" stroke="#e9efff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g fill="#9eb9ff">
+    <circle cx="662" cy="75" r="3"/><circle cx="673" cy="75" r="3"/><circle cx="684" cy="75" r="3"/>
+    <circle cx="808" cy="110" r="5"/>
+  </g>
+  <g fill="#171e34" stroke="#4c608d" stroke-width="1.5">
+    <rect x="872" y="28" width="172" height="44" rx="12"/>
+    <rect x="872" y="88" width="172" height="44" rx="12"/>
+    <rect x="872" y="148" width="172" height="44" rx="12"/>
+  </g>
+  <circle cx="897" cy="50" r="6" fill="#cca6ff"/>
+  <circle cx="897" cy="110" r="6" fill="#82e4bc"/>
+  <circle cx="897" cy="170" r="6" fill="#81c8fa"/>
+  <g fill="#ecf0ff" font-family="DejaVu Sans Mono, monospace" font-size="19">
+    <text x="919" y="57">AI shell</text><text x="919" y="117">Logs</text><text x="919" y="177">Docker</text>
+  </g>
+</svg>
